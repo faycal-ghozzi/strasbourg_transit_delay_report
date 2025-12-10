@@ -1,0 +1,19 @@
+version: "3.8"
+services:
+  backend:
+    build:
+      context: ./backend
+    volumes:
+      - ./data:/data/csv:ro  # mount a local data folder with your CSVs
+    ports:
+      - "8000:8000"
+    environment:
+      - CSV_DATA_DIR=/data/csv
+
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
