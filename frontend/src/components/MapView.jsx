@@ -1,80 +1,110 @@
-import React, { useEffect } from "react";
-import {
-  MapContainer,
-  TileLayer,
-  Popup,
-  useMap,
-  CircleMarker,
-} from "react-leaflet";
+import React from "react";
+import { MapContainer, TileLayer, CircleMarker, Tooltip } from "react-leaflet";
+import chroma from "chroma-js";
 import "leaflet/dist/leaflet.css";
-import "leaflet.heat";
 
-function HeatLayer({ heatPoints }) {
-  const map = useMap();
+export default function MapView({ choroplethData }) {
+  if (!choroplethData || choroplethData.length === 0) {
+    return <div style={{ padding: 24 }}>No data to display</div>;
+  }
 
-  useEffect(() => {
-    if (!map || !heatPoints || heatPoints.length === 0) return;
+  const delays = choroplethData.map(s => s.mean_delay);
+  const min = Math.min(...delays);
+  const max = Math.max(...delays);
 
-    const pts = heatPoints
-      .filter((p) => p[0] != null && p[1] != null)
-      .map((p) => [p[1], p[0], p[2] || 1]); // [lat, lon, weight]
+  const lateScale = chroma.scale(["#3498db", "#b30000"]).domain([1, Math.max(2, max)]);
 
-    if (pts.length === 0) return;
+  const getColor = (delay) => {
+    if (delay < -1) {
+      return "#b30000";
+    } else if (delay <= 1 && delay >= -1) {
+      return "#3498db";
+    } else {
+      return lateScale(delay).hex();
+    }
+  };
 
-    const heat = window.L.heatLayer(pts, {
-      radius: 25,
-      blur: 15,
-      maxZoom: 17,
-    }).addTo(map);
-
-    return () => {
-      map.removeLayer(heat);
-    };
-  }, [heatPoints, map]);
-
-  return null;
-}
-
-function getStopColor(typesString) {
-  const t = (typesString || "").toLowerCase();
-  if (t.includes("tram")) return "red";
-  if (t.includes("bus")) return "blue";
-  return "gray";
-}
-
-export default function MapView({ stops, heatPoints }) {
   return (
-    <MapContainer
-      center={[48.5734, 7.7521]}  // Strasbourg center
-      zoom={13}
-      zoomControl={true}
-      style={{ height: "100vh", width: "100%" }}
-    >
-      <TileLayer
-        attribution='&copy; OpenStreetMap contributors'
-        url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-      />
-
-      <HeatLayer heatPoints={heatPoints} />
-
-      {stops.map((s) => {
-        const color = getStopColor(s.types);
-        return (
+    <div style={{ height: "100%", width: "100%", position: "relative" }}>
+      <MapContainer
+        center={[48.5839, 7.7455]}
+        zoom={13}
+        style={{ height: "100%", width: "100%" }}
+      >
+        <TileLayer
+          url="https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png"
+          attribution="&copy; OpenTopoMap contributors"
+        />
+        {choroplethData.map((s, i) => (
           <CircleMarker
-            key={s.stop_id}
+            key={i}
             center={[s.stop_lat, s.stop_lon]}
-            radius={6}
-            pathOptions={{ color, fillColor: color, fillOpacity: 0.8 }}
+            radius={10}
+            fillOpacity={0.8}
+            color={getColor(s.mean_delay)}
+            fillColor={getColor(s.mean_delay)}
+            stroke={false}
           >
-            <Popup>
-              <strong>{s.stop_id}</strong><br />
-              Types: {s.types}<br />
-              Retard moyen: {typeof s.mean_delay === "number" ? s.mean_delay.toFixed(1) : "N/A"} min<br />
-              Mesures: {s.count}
-            </Popup>
+            <Tooltip>
+              <div>
+                <div><b>Route:</b> {s.route_short_name || "N/A"}</div>
+                <div><b>Type:</b> {s.type || "N/A"}</div>
+                <div><b>Stop ID:</b> {s.stop_id}</div>
+                <div><b>Delay:</b> {s.mean_delay.toFixed(2)} min</div>
+              </div>
+            </Tooltip>
           </CircleMarker>
-        );
-      })}
-    </MapContainer>
+        ))}
+      </MapContainer>
+
+      <div
+        style={{
+          position: "absolute",
+          bottom: 30,
+          left: 10,
+          background: "rgba(255,255,255,0.9)",
+          padding: "8px",
+          borderRadius: "4px",
+          zIndex: 1000,
+          minWidth: 200
+        }}
+      >
+        <div style={{ fontSize: 12, marginBottom: 4 }}>Retard (min):</div>
+        <div style={{ display: "flex", alignItems: "center", marginBottom: 4 }}>
+          <span style={{ color: "#b30000", fontSize: 12 }}>{min.toFixed(1)}</span>
+          <div
+            style={{
+              width: 30,
+              height: 10,
+              background: `#b30000`,
+              margin: "0 4px"
+            }}
+          />
+          <span style={{ color: "#3498db", fontSize: 12 }}>-1</span>
+          <div
+            style={{
+              width: 40,
+              height: 10,
+              background: `#3498db`,
+              margin: "0 4px"
+            }}
+          />
+          <span style={{ color: "#3498db", fontSize: 12 }}>1</span>
+          <div
+            style={{
+              width: 60,
+              height: 10,
+              background: `linear-gradient(to right, #3498db, #b30000)`,
+              margin: "0 4px"
+            }}
+          />
+          <span style={{ color: "#b30000", fontSize: 12 }}>{max.toFixed(1)}</span>
+        </div>
+        <div style={{ fontSize: 11 }}>
+          <span style={{ color: "#b30000" }}>Red</span>: Trop en avance/retard,&nbsp;
+          <span style={{ color: "#3498db" }}>Blue</span>: à l'heure
+        </div>
+      </div>
+    </div>
   );
 }

@@ -3,24 +3,35 @@ import axios from 'axios'
 import MapView from './components/MapView'
 import Sidebar from './components/Sidebar'
 import Charts from './components/Charts'
+import GtfsUploadModal from './components/GtfsUploadModal'
+import { Dialog, DialogTitle, DialogContent, DialogActions, Button, LinearProgress } from '@mui/material'
 
-// Detect backend URL:
-// - use VITE_API_BASE if defined
-// - otherwise assume same host on port 8000
 const API_BASE =
   import.meta.env.VITE_API_BASE ||
   `${window.location.protocol}//${window.location.hostname}:8000`
 
 export default function App() {
   const [stops, setStops] = useState([])
-  const [heatPoints, setHeatPoints] = useState([])
+  const [choroplethData, setChoroplethData] = useState([])
   const [types, setTypes] = useState([])
   const [selectedTypes, setSelectedTypes] = useState([])
   const [hourRange, setHourRange] = useState([4,22])
   const [globalStats, setGlobalStats] = useState(null)
   const [hourStats, setHourStats] = useState([])
+  const [uploadModal, setUploadModal] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [delayFilter, setDelayFilter] = useState("all")
+  const [importing, setImporting] = useState(false)
+  const [importDone, setImportDone] = useState(false)
+  const [importError, setImportError] = useState(null)
 
-  // Load types only once
+  const filteredChoroplethData = choroplethData.filter(s => {
+    if (delayFilter === "early") return s.mean_delay < -1;
+    if (delayFilter === "on_time") return s.mean_delay >= -1 && s.mean_delay <= 1;
+    if (delayFilter === "late") return s.mean_delay > 1;
+    return true;
+  });
+
   useEffect(() => {
     axios
       .get(`${API_BASE}/stops`)
@@ -34,58 +45,142 @@ export default function App() {
         setSelectedTypes(allTypes)
       })
       .catch(err => {
-        console.error('Error fetching /stops for types:', err)
+        console.error(err)
       })
   }, [])
 
-  // Refetch all data whenever filters change
   useEffect(() => {
+    applyFilters()
+  }, [])
+
+  const applyFilters = () => {
+    setLoading(true)
     const params = {
       types: selectedTypes.join(','),
       hour_min: hourRange[0],
       hour_max: hourRange[1]
     }
 
-    axios
-      .get(`${API_BASE}/stops`, { params })
-      .then(r => setStops(r.data))
-      .catch(err => console.error('Error fetching /stops:', err))
+    Promise.all([
+      axios.get(`${API_BASE}/stops`, { params }),
+      axios.get(`${API_BASE}/choropleth`, { params }),
+      axios.get(`${API_BASE}/stats/global`, { params }),
+      axios.get(`${API_BASE}/stats/by-hour`, { params })
+    ])
+      .then(([stopsRes, choroplethRes, globalStatsRes, hourStatsRes]) => {
+        setStops(stopsRes.data)
+        setChoroplethData(choroplethRes.data)
+        setGlobalStats(globalStatsRes.data)
+        setHourStats(hourStatsRes.data)
+      })
+      .catch(err => {
+        setStops([])
+        setChoroplethData([])
+        setGlobalStats(null)
+        setHourStats([])
+      })
+      .finally(() => setLoading(false))
+  }
 
-    axios
-      .get(`${API_BASE}/heatmap`, { params })
-      .then(r => setHeatPoints(r.data.points))
-      .catch(err => console.error('Error fetching /heatmap:', err))
+  const handleOpenUploadModal = () => setUploadModal(true)
+  const handleCloseUploadModal = () => setUploadModal(false)
 
-    axios
-      .get(`${API_BASE}/stats/global`, { params })
-      .then(r => setGlobalStats(r.data))
-      .catch(err => console.error('Error fetching /stats/global:', err))
+  const handleUploadFiles = async (files) => {
+    setImporting(true)
+    setImportDone(false)
+    setImportError(null)
+    const formData = new FormData()
+    files.forEach(file => {
+      formData.append('files', file)
+    })
+    try {
+      await axios.post(`${API_BASE}/import-record`, formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        onUploadProgress: (progressEvent) => {
+        }
+      })
+      setImportDone(true)
+      setUploadModal(false)
+      applyFilters()
+    } catch (err) {
+      setImportError("Erreur lors de l'import.")
+    } finally {
+      setImporting(false)
+    }
+  }
 
-    axios
-      .get(`${API_BASE}/stats/by-hour`, { params })
-      .then(r => setHourStats(r.data))
-      .catch(err => console.error('Error fetching /stats/by-hour:', err))
-  }, [selectedTypes, hourRange])
+  const noData = !loading && (!choroplethData || choroplethData.length === 0)
 
   return (
     <div className="app">
-      <div className="sidebar">
-        <Sidebar
-          types={types}
-          selectedTypes={selectedTypes}
-          setSelectedTypes={setSelectedTypes}
-          hourRange={hourRange}
-          setHourRange={setHourRange}
-          globalStats={globalStats}
-        />
-        <Charts hourStats={hourStats} />
-      </div>
-      <div className="mapcontainer">
-        <MapView
-          stops={stops}
-          heatPoints={heatPoints}
-        />
-      </div>
+      {loading && (
+        <div className="loading-modal">
+          <div className="spinner" />
+          <div>Loading data...</div>
+        </div>
+      )}
+      {importing && (
+        <div className="loading-modal">
+          <LinearProgress style={{ width: 200, marginBottom: 16 }} />
+          <div>Importation en cours...</div>
+        </div>
+      )}
+      <Dialog open={importDone} onClose={() => setImportDone(false)}>
+        <DialogTitle>Import terminé</DialogTitle>
+        <DialogContent>Les fichiers ont été importés avec succès.</DialogContent>
+        <DialogActions>
+          <Button onClick={() => setImportDone(false)} autoFocus>OK</Button>
+        </DialogActions>
+      </Dialog>
+      <Dialog open={!!importError} onClose={() => setImportError(null)}>
+        <DialogTitle>Erreur</DialogTitle>
+        <DialogContent>{importError}</DialogContent>
+        <DialogActions>
+          <Button onClick={() => setImportError(null)} autoFocus>OK</Button>
+        </DialogActions>
+      </Dialog>
+      {noData ? (
+        <div style={{ maxWidth: 400, margin: "80px auto", textAlign: "center" }}>
+          <h2>Rapport ponctualité CTS</h2>
+          <Button
+            variant='outlined'
+            size='large'
+            onClick={handleOpenUploadModal}
+            style={{ marginTop: 32 }}
+          >
+            Importer les rapports GTFS
+          </Button>
+        </div>
+      ) : (
+        <>
+          <div className="sidebar">
+            <Sidebar
+              types={types}
+              selectedTypes={selectedTypes}
+              setSelectedTypes={setSelectedTypes}
+              hourRange={hourRange}
+              setHourRange={setHourRange}
+              globalStats={globalStats}
+              onImportGtfs={handleOpenUploadModal}
+              delayFilter={delayFilter}
+              setDelayFilter={setDelayFilter}
+              onApply={applyFilters}
+            />
+            <Charts hourStats={hourStats} />
+          </div>
+          <div className="mapcontainer">
+            <MapView
+              stops={stops}
+              choroplethData={filteredChoroplethData}
+            />
+          </div>
+        </>
+      )}
+      <GtfsUploadModal
+        open={uploadModal}
+        onClose={handleCloseUploadModal}
+        onUpload={handleUploadFiles}
+      />
     </div>
   )
 }

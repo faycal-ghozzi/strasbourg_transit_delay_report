@@ -1,82 +1,42 @@
+from io import BytesIO
 import pandas as pd
-from pathlib import Path
-from typing import Optional
-import numpy as np
 
-DATA_DIR = Path("../../data/")  # mounted by docker-compose; keep path stable
+from sqlalchemy import inspect
 
-def load_and_clean(csv_pattern="gtfs-comparatif-*.csv"):
-    files = sorted(list(DATA_DIR.glob(csv_pattern)))
-    if not files:
-        raise FileNotFoundError(f"No CSV files found in {DATA_DIR} matching {csv_pattern}")
+from db import SessionLocal, engine, Base
+from models import GtfsRecord
 
-    dfs = [pd.read_csv(p) for p in files]
+def safe_hour(v):
+    try:
+        return int(str(v).split(':')[0])
+    except Exception:
+        return None
+
+async def load_and_clean(files):    
+
+    dfs = [pd.read_csv(BytesIO((await f.read())), encoding="utf-8") for f in files]
+    
     df = pd.concat(dfs, ignore_index=True)
 
-    # basic cleaning
     df = df.dropna(subset=['stop_lat','stop_lon','ponctuality','departure_time_theorique'])
     df['stop_lat'] = pd.to_numeric(df['stop_lat'], errors='coerce')
     df['stop_lon'] = pd.to_numeric(df['stop_lon'], errors='coerce')
     df['ponctuality'] = pd.to_numeric(df['ponctuality'], errors='coerce')
-    # keep reasonable range in seconds
-    df = df[(df['ponctuality'] >= -1800) & (df['ponctuality'] <= 3600)]
 
-    # Extract hour even for GTFS-style 24:xx
-    def safe_hour(v):
-        try:
-            return int(str(v).split(':')[0])
-        except Exception:
-            return None
+    df = df[(df['ponctuality'] >= -1800) & (df['ponctuality'] <= 3600)]
 
     df['heure'] = df['departure_time_theorique'].apply(safe_hour)
     df = df.dropna(subset=['heure'])
     df['heure'] = df['heure'].astype(int)
 
-    # filter 4..22
     df = df[(df['heure'] >= 4) & (df['heure'] <= 22)].copy()
 
-    # minute-based punctuality and positive "retard"
     df['ponctuality_min'] = df['ponctuality'] / 60.0
     df['retard_min_pos'] = df['ponctuality_min'].clip(lower=0)
 
-    # ensure types present
     if 'type' not in df.columns:
         df['type'] = 'unknown'
-
-    # aggregate by stop
-    stop_agg = (
-        df.groupby('stop_id')
-        .agg(
-            stop_lat=('stop_lat', 'first'),
-            stop_lon=('stop_lon', 'first'),
-            types=('type', lambda x: ','.join(sorted(set(x)))),
-            mean_delay=('ponctuality_min', 'mean'),
-            median_delay=('ponctuality_min', 'median'),
-            min_delay=('ponctuality_min', 'min'),
-            max_delay=('ponctuality_min', 'max'),
-            count=('ponctuality_min', 'count')
-        ).reset_index()
-    )
-
-    # hourly aggregates (4..22)
-    hour_agg = (
-        df.groupby('heure')
-        .agg(count=('ponctuality_min', 'count'), mean_delay=('ponctuality_min','mean'))
-        .reset_index()
-        .sort_values('heure')
-    )
-
-    # type aggregates
-    type_agg = (
-        df.groupby('type')
-        .agg(count=('ponctuality_min','count'), mean_delay=('ponctuality_min','mean'))
-        .reset_index()
-    )
-
-    # heatmap points (geojson-like list of [lon, lat, weight])
-    heat_points = df[['stop_lon','stop_lat','retard_min_pos']].dropna().values.tolist()
-
-    # keep raw (limited-columns) for endpoints
+    
     df_raw = df[[
         'trip_id','route_id','route','type','direction','jour',
         'stop_id','stop_sequence','stop_lat','stop_lon',
@@ -86,10 +46,66 @@ def load_and_clean(csv_pattern="gtfs-comparatif-*.csv"):
         'retard_min_pos'
     ]].copy()
 
-    return {
-        'df_raw': df_raw,
-        'stop_agg': stop_agg,
-        'hour_agg': hour_agg,
-        'type_agg': type_agg,
-        'heat_points': heat_points
-    }
+    try:
+        persist_to_db(df_raw)
+        return {
+            'message': f'Loaded & Saved {len(df_raw)} lines to DB'  
+        }
+    except Exception as e:
+        print(f'Error writing data to DB : {e}')
+
+def persist_to_db(df: pd.DataFrame):
+    inspector = inspect(engine)
+    if not inspector.has_table(GtfsRecord.__tablename__):
+        Base.metadata.create_all(bind=engine, tables=[GtfsRecord.__table__])
+
+    df = df.drop_duplicates(subset=['trip_id', 'stop_id', 'departure_time_theorique'])
+
+    with SessionLocal() as db:
+        existing = db.query(
+            GtfsRecord.trip_id,
+            GtfsRecord.stop_id,
+            GtfsRecord.departure_time_theorique
+        ).all()
+        existing_keys = set((t, s, d) for t, s, d in existing)
+
+        new_rows = df[
+            ~df.set_index(['trip_id', 'stop_id', 'departure_time_theorique']).index.isin(existing_keys)
+        ]
+
+        mappings = [
+            {str(k): v for k, v in record.items()}
+            for record in new_rows.to_dict(orient="records")
+        ]
+        if mappings:
+            db.bulk_insert_mappings(GtfsRecord.__mapper__, mappings)
+            db.commit()
+
+def load_data_from_db() -> pd.DataFrame:
+    with SessionLocal() as db:
+        records = db.query(GtfsRecord).all()
+        df = pd.DataFrame([{
+            'trip_id': r.trip_id,
+            'route_id': r.route_id,
+            'route': r.route,
+            'type': r.type,
+            'direction': r.direction,
+            'jour': r.jour,
+            'stop_id': r.stop_id,
+            'stop_sequence': r.stop_sequence,
+            'stop_lat': r.stop_lat,
+            'stop_lon': r.stop_lon,
+            'arrival_time_theorique': r.arrival_time_theorique,
+            'departure_time_theorique': r.departure_time_theorique,
+            'arrival_time_reel': r.arrival_time_reel,
+            'departure_time_reel': r.departure_time_reel,
+            'ponctuality': r.ponctuality,
+            'service_id': r.service_id,
+            'route_type': r.route_type,
+            'route_short_name': r.route_short_name,
+            'direction_id': r.direction_id,
+            'heure': r.heure,
+            'ponctuality_min': r.ponctuality_min,
+            'retard_min_pos': r.retard_min_pos
+        } for r in records])
+    return df
